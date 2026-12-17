@@ -73,7 +73,9 @@ RUN python3 -m pip install --no-cache-dir --no-deps \
         "pyloudnorm" \
         "pykakasi==2.3.0" \
         "pyyaml" \
-        "tqdm"
+        "tqdm" \
+        "fastapi" \
+        "uvicorn[standard]"
 
 # Verify all imports & auto-heal any missing pure-python dep at build time
 RUN python3 - <<'PYEOF'

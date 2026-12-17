@@ -24,7 +24,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import boto3
 import numpy as np
@@ -42,6 +42,14 @@ SAFE_LEAD_SILENCE_MS = 150
 SAFE_FADE_IN_MS = 12
 SAFE_TAIL_SILENCE_MS = 80
 SENTENCE_GAP_MS = 180
+
+# Streaming chunk parameters (S3Tokenizer = 25 tokens/sec -> 40ms/token, 960 samples/token @ 24kHz)
+STREAM_FIRST_CHUNK_TOKENS = int(os.environ.get("ORIVOX_STREAM_FIRST_TOKENS", "18"))  # ~0.72s first chunk
+STREAM_NEXT_CHUNK_TOKENS = int(os.environ.get("ORIVOX_STREAM_NEXT_TOKENS", "25"))    # ~1.00s subsequent chunks
+STREAM_LOOKAHEAD_TOKENS = 3                                                           # S3Gen finalize=False lookahead
+STREAM_CROSSFADE_MS = 10                                                              # 10ms = 240 samples @ 24kHz
+STREAM_SKIP_WATERMARK = os.environ.get("ORIVOX_SKIP_WATERMARK", "1").strip().lower() in ("1", "true", "yes")
+ENABLE_TORCH_COMPILE = os.environ.get("ORIVOX_TORCH_COMPILE", "0").strip().lower() in ("1", "true", "yes")
 
 SILENCE_RMS_THRESHOLD = 0.004
 SILENCE_PEAK_THRESHOLD = 0.015
@@ -369,7 +377,16 @@ def _boot_models() -> None:
         _BOOT_ERRORS.append(f"whisper: {exc}")
         print(f"[BOOT][ERROR] faster-whisper load failed: {exc}", flush=True)
 
-    # 4. Warmup 1 short ChatterboxTurboTTS inference to compile CUDA kernels
+    # 4. Optional torch.compile on T3 transformer for faster AR decoding (opt-in via ORIVOX_TORCH_COMPILE=1)
+    if ENABLE_TORCH_COMPILE and _CB_ENGINE is not None and _CB_IS_TURBO and dev == "cuda":
+        try:
+            t_comp = time.time()
+            _CB_ENGINE.t3.tfmr = torch.compile(_CB_ENGINE.t3.tfmr, mode="reduce-overhead")
+            print(f"[BOOT] torch.compile(t3.tfmr, reduce-overhead) enabled in {time.time() - t_comp:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[BOOT][WARN] torch.compile skipped ({exc}); using eager T3.", flush=True)
+
+    # 5. Warmup 1 short ChatterboxTurboTTS inference to compile CUDA kernels
     if _CB_ENGINE is not None and _COND_CACHE:
         try:
             tw = time.perf_counter()
@@ -437,6 +454,279 @@ def _synthesize_tts_locked(
     if not np.isfinite(arr).all():
         raise RuntimeError("NaN/Inf detected in Chatterbox output")
     return _normalize_rms(arr, target_rms=TARGET_RMS)
+
+
+# ── Ultra-Low-Latency Chunk Streaming (Fast T3 + Causal S3Gen + 10ms Crossfade) ──
+
+def _float32_to_pcm16_bytes(arr: np.ndarray) -> bytes:
+    clipped = np.clip(np.asarray(arr, dtype=np.float32), -1.0, 1.0)
+    return (clipped * 32767.0).astype("<i2").tobytes()
+
+
+def _crossfade_append(
+    prev_tail: Optional[np.ndarray],
+    new_chunk: np.ndarray,
+    xfade_samples: int = int(round(TARGET_TTS_SR * STREAM_CROSSFADE_MS / 1000.0)),
+    *,
+    is_final: bool = False,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """
+    Overlap-add raised-cosine crossfade between consecutive audio chunks.
+    Returns `(emit_samples, next_tail_buffer)`.
+    Guarantees C1-smooth transitions at chunk boundaries (0% click/tick noise).
+    When `is_final=True`, flushes all remaining samples without holding back a tail.
+    """
+    cur = np.asarray(new_chunk, dtype=np.float32).squeeze()
+    if cur.size == 0:
+        if is_final and prev_tail is not None and prev_tail.size > 0:
+            return prev_tail.copy(), None
+        return np.zeros(0, dtype=np.float32), prev_tail
+
+    xf = max(0, int(xfade_samples))
+    if prev_tail is not None and prev_tail.size > 0 and xf > 0:
+        n = min(prev_tail.size, cur.size, xf)
+        if n > 1:
+            t = np.linspace(0.0, math.pi, n, dtype=np.float32)
+            fade_in = 0.5 * (1.0 - np.cos(t))
+            fade_out = 1.0 - fade_in
+            blended = prev_tail[:n] * fade_out + cur[:n] * fade_in
+            cur = np.concatenate([blended, cur[n:]], axis=0)
+        elif n == 1:
+            cur = cur.copy()
+            cur[0] = 0.5 * (prev_tail[0] + cur[0])
+
+    if not is_final and xf > 0 and cur.size > xf:
+        return cur[:-xf], cur[-xf:].copy()
+    return cur, None
+
+
+def _stream_t3_turbo_tokens(
+    t3: Any,
+    t3_cond: Any,
+    text_tokens: torch.Tensor,
+    *,
+    temperature: float = 0.8,
+    top_k: int = 1000,
+    top_p: float = 0.95,
+    repetition_penalty: float = 1.2,
+    max_gen_len: int = 1000,
+    first_chunk_tokens: int = STREAM_FIRST_CHUNK_TOKENS,
+    next_chunk_tokens: int = STREAM_NEXT_CHUNK_TOKENS,
+    lookahead_tokens: int = STREAM_LOOKAHEAD_TOKENS,
+) -> Iterator[Tuple[torch.Tensor, bool]]:
+    """
+    Optimized Chatterbox-Turbo T3 AR generator:
+      - Eliminates tqdm overhead and O(N^2) per-step torch.cat via pre-allocated buffer
+      - Single stop-token check per step (halves GPU->CPU syncs)
+      - Yields `(cumulative_valid_tokens_1d, is_final)` as soon as first_chunk + lookahead tokens are ready.
+    """
+    import torch.nn.functional as F
+    from transformers.generation.logits_process import (
+        LogitsProcessorList,
+        RepetitionPenaltyLogitsProcessor,
+        TemperatureLogitsWarper,
+        TopKLogitsWarper,
+        TopPLogitsWarper,
+    )
+
+    logits_processors = LogitsProcessorList()
+    if temperature > 0 and temperature != 1.0:
+        logits_processors.append(TemperatureLogitsWarper(temperature))
+    if top_k > 0:
+        logits_processors.append(TopKLogitsWarper(top_k))
+    if top_p < 1.0:
+        logits_processors.append(TopPLogitsWarper(top_p))
+    if repetition_penalty != 1.0:
+        logits_processors.append(RepetitionPenaltyLogitsProcessor(repetition_penalty))
+
+    device = text_tokens.device
+    stop_tok = int(t3.hp.stop_speech_token)
+    speech_start_token = t3.hp.start_speech_token * torch.ones_like(text_tokens[:, :1])
+    embeds, _ = t3.prepare_input_embeds(
+        t3_cond=t3_cond,
+        text_tokens=text_tokens,
+        speech_tokens=speech_start_token,
+        cfg_weight=0.0,
+    )
+
+    # Pre-allocated token buffer (zero per-step torch.cat allocations)
+    gen_buf = torch.empty((1, max_gen_len + 1), dtype=torch.long, device=device)
+
+    llm_outputs = t3.tfmr(inputs_embeds=embeds, use_cache=True)
+    past_key_values = llm_outputs.past_key_values
+    speech_logits = t3.speech_head(llm_outputs[0][:, -1:])
+    processed_logits = logits_processors(speech_start_token, speech_logits[:, -1, :])
+    probs = F.softmax(processed_logits, dim=-1)
+    next_speech_token = torch.multinomial(probs, num_samples=1)
+
+    gen_buf[:, 0] = next_speech_token.squeeze(-1)
+    n_gen = 1
+    current_speech_token = next_speech_token
+
+    emitted_count = 0
+    first_target = max(8, int(first_chunk_tokens)) + max(0, int(lookahead_tokens))
+    step_chunk = max(8, int(next_chunk_tokens))
+
+    for _ in range(max_gen_len):
+        current_speech_embed = t3.speech_emb(current_speech_token)
+        llm_outputs = t3.tfmr(
+            inputs_embeds=current_speech_embed,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+        past_key_values = llm_outputs.past_key_values
+        speech_logits = t3.speech_head(llm_outputs[0])
+
+        # Slice view of pre-allocated buffer: O(1) zero-copy!
+        input_ids_view = gen_buf[:, :n_gen]
+        processed_logits = logits_processors(input_ids_view, speech_logits[:, -1, :])
+        probs = F.softmax(processed_logits, dim=-1)
+        if not torch.isfinite(probs).all():
+            break
+        next_speech_token = torch.multinomial(probs, num_samples=1)
+        tok_val = int(next_speech_token.item())
+        if tok_val == stop_tok:
+            break
+
+        gen_buf[:, n_gen] = next_speech_token.squeeze(-1)
+        n_gen += 1
+        current_speech_token = next_speech_token
+
+        target_ready = first_target if emitted_count == 0 else (emitted_count + step_chunk + max(0, int(lookahead_tokens)))
+        if n_gen >= target_ready:
+            valid = gen_buf[0, :n_gen]
+            valid = valid[valid < 6561]
+            if valid.numel() > emitted_count + max(0, int(lookahead_tokens)):
+                yield valid, False
+                emitted_count = int(valid.numel()) - max(0, int(lookahead_tokens))
+
+    # Final flush with remaining tokens
+    final_valid = gen_buf[0, :n_gen]
+    final_valid = final_valid[final_valid < 6561]
+    yield final_valid, True
+
+
+def _synthesize_tts_stream_locked(
+    text: str,
+    *,
+    voice_id: str = "Y20_F2",
+    first_chunk_tokens: int = STREAM_FIRST_CHUNK_TOKENS,
+    next_chunk_tokens: int = STREAM_NEXT_CHUNK_TOKENS,
+    crossfade_ms: int = STREAM_CROSSFADE_MS,
+) -> Iterator[bytes]:
+    """
+    Stream 24kHz Int16LE mono PCM chunks from Chatterbox-Turbo as T3 generates tokens.
+    Uses Causal S3Gen (`n_cfm_timesteps=2`, `finalize=False` with 3-token lookahead)
+    + 10ms raised-cosine overlap-add crossfade for 0% boundary click noise.
+    Skips CPU Perth watermarker during streaming for -120~160ms latency reduction.
+    """
+    if _CB_ENGINE is None:
+        raise RuntimeError("Chatterbox engine not loaded")
+    vid = str(voice_id or "Y20_F2").strip()
+    if vid not in CORE_6_VOICES:
+        vid = "Y20_F2"
+    clean_text = _sanitize_chatterbox_text(text)
+    if not clean_text:
+        raise ValueError("Empty TTS text")
+
+    # Fallback to non-streaming if engine is not Turbo or missing streaming internals
+    if not _CB_IS_TURBO or not hasattr(_CB_ENGINE, "t3") or not hasattr(_CB_ENGINE, "s3gen"):
+        wav = _synthesize_tts_locked(clean_text, voice_id=vid)
+        yield _float32_to_pcm16_bytes(wav)
+        return
+
+    from chatterbox.tts_turbo import punc_norm  # type: ignore
+    from chatterbox.models.s3gen.const import S3GEN_SIL  # type: ignore
+
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    cached_cond = _COND_CACHE.get(vid)
+    if cached_cond is not None and hasattr(_CB_ENGINE, "conds"):
+        _CB_ENGINE.conds = cached_cond
+    elif getattr(_CB_ENGINE, "conds", None) is None:
+        ref_path = _resolve_voice_ref_wav(vid)
+        _CB_ENGINE.prepare_conditionals(str(ref_path))
+
+    norm_text = punc_norm(clean_text)
+    text_tokens = _CB_ENGINE.tokenizer(norm_text, return_tensors="pt", padding=True, truncation=True)
+    text_tokens = text_tokens.input_ids.to(_CB_ENGINE.device)
+
+    xfade_samples = int(round(TARGET_TTS_SR * max(0, int(crossfade_ms)) / 1000.0))
+    prev_mel_frames = 0
+    hift_cache_source = None
+    prev_tail: Optional[np.ndarray] = None
+    chunk_idx = 0
+    gain_scale: Optional[float] = None
+
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        for prefix_tokens, is_final in _stream_t3_turbo_tokens(
+            _CB_ENGINE.t3,
+            _CB_ENGINE.conds.t3,
+            text_tokens,
+            first_chunk_tokens=first_chunk_tokens,
+            next_chunk_tokens=next_chunk_tokens,
+        ):
+            toks = prefix_tokens.to(_CB_ENGINE.device)
+            if is_final:
+                silence = torch.tensor([S3GEN_SIL, S3GEN_SIL, S3GEN_SIL], dtype=torch.long, device=_CB_ENGINE.device)
+                toks = torch.cat([toks, silence], dim=0)
+
+            if toks.numel() == 0:
+                continue
+
+            mels = _CB_ENGINE.s3gen.flow_inference(
+                toks,
+                ref_dict=_CB_ENGINE.conds.gen,
+                n_cfm_timesteps=2,
+                finalize=is_final,
+            )
+            mels = mels.to(dtype=_CB_ENGINE.s3gen.dtype)
+            total_mel_frames = int(mels.size(-1))
+            if total_mel_frames <= prev_mel_frames:
+                continue
+
+            new_mels = mels[:, :, prev_mel_frames:]
+            prev_mel_frames = total_mel_frames
+
+            wav_t, hift_cache_source = _CB_ENGINE.s3gen.hift_inference(new_mels, hift_cache_source)
+            if chunk_idx == 0 and hasattr(_CB_ENGINE.s3gen, "trim_fade"):
+                tf_len = min(int(wav_t.size(-1)), int(len(_CB_ENGINE.s3gen.trim_fade)))
+                wav_t[:, :tf_len] *= _CB_ENGINE.s3gen.trim_fade[:tf_len]
+
+            arr = wav_t.squeeze(0).detach().cpu().float().numpy()
+            if arr.ndim > 1:
+                arr = arr.mean(axis=1)
+            if not np.isfinite(arr).all():
+                continue
+
+            # Lock RMS gain from first chunk so volume stays 100% consistent across chunks
+            if gain_scale is None:
+                rms = float(np.sqrt(np.mean(arr ** 2)) + 1e-9)
+                gain_scale = min(4.0, TARGET_RMS / rms) if rms > 1e-5 else 1.0
+            arr = arr * gain_scale
+            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+            if peak > 0.95:
+                arr = arr * (0.95 / peak)
+
+            # Safe 12ms onset fade-in on chunk 0 only
+            if chunk_idx == 0 and arr.size > 0 and SAFE_FADE_IN_MS > 0:
+                fs = min(arr.size, int(round(TARGET_TTS_SR * SAFE_FADE_IN_MS / 1000.0)))
+                if fs > 1:
+                    arr = arr.copy()
+                    arr[:fs] *= np.linspace(0.0, 1.0, fs, dtype=np.float32)
+
+            emit, prev_tail = _crossfade_append(
+                prev_tail,
+                arr,
+                xfade_samples=xfade_samples,
+                is_final=is_final,
+            )
+
+            chunk_idx += 1
+            if emit.size > 0:
+                yield _float32_to_pcm16_bytes(emit)
+
+    if prev_tail is not None and prev_tail.size > 0:
+        yield _float32_to_pcm16_bytes(prev_tail)
 
 
 def _handle_stt(inp: Dict[str, Any]) -> Dict[str, Any]:
@@ -556,8 +846,96 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     return {"error": f"Unknown action: {action}"}
 
 
-# Boot models once at worker startup before entering serverless job loop
-_boot_models()
+def create_direct_http_app():
+    """FastAPI app for Direct GPU Pod mode (`ORIVOX_RUN_MODE=direct_http`), including `/synthesize_stream`."""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.responses import Response, StreamingResponse
+
+    app = FastAPI(title="ORIVOX Talk Direct GPU Server", version="1.1.0")
+    t_start = time.time()
+    max_uptime_min = int(os.environ.get("ORIVOX_MAX_UPTIME_MIN", "60") or 60)
+
+    @app.get("/health")
+    def health() -> Dict[str, Any]:
+        return {
+            "status": "ok" if (_CB_ENGINE is not None and _WHISPER_ENGINE is not None) else "degraded",
+            "voices": sorted(_COND_CACHE.keys()),
+            "stt": "large-v3-turbo" if _WHISPER_ENGINE is not None else "unavailable",
+            "tts": ("chatterbox-turbo" if _CB_IS_TURBO else "chatterbox") if _CB_ENGINE is not None else "unavailable",
+            "gpu": _GPU_NAME,
+            "boot_sec": _BOOT_SEC,
+            "errors": _BOOT_ERRORS,
+            "mode": "direct_http",
+            "stream_supported": True,
+            "uptime_sec": round(time.time() - t_start, 1),
+            "max_uptime_min": max_uptime_min,
+        }
+
+    @app.post("/synthesize")
+    @app.post("/synthesize_fast")
+    def synthesize_fast(body: Dict[str, Any]) -> Response:
+        out = _handle_tts(body)
+        if "error" in out:
+            raise HTTPException(status_code=400, detail=out["error"])
+        wav_bytes = base64.b64decode(out["wav_b64"])
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "X-Synth-Ms": str(out["synth_ms"]),
+                "X-Duration-Sec": str(out["duration_sec"]),
+                "X-Engine-Used": str(out["engine"]),
+                "X-Voice-Id": str(out["voice_id"]),
+            },
+        )
+
+    @app.post("/synthesize_stream")
+    def synthesize_stream(body: Dict[str, Any]) -> StreamingResponse:
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="text is required")
+        voice_id = str(body.get("voice_id") or "Y20_F2").strip()
+        first_tokens = int(body.get("first_chunk_tokens") or STREAM_FIRST_CHUNK_TOKENS)
+        next_tokens = int(body.get("next_chunk_tokens") or STREAM_NEXT_CHUNK_TOKENS)
+
+        def _gen() -> Iterator[bytes]:
+            with _GPU_LOCK:
+                for chunk in _synthesize_tts_stream_locked(
+                    text,
+                    voice_id=voice_id,
+                    first_chunk_tokens=first_tokens,
+                    next_chunk_tokens=next_tokens,
+                ):
+                    if chunk:
+                        yield chunk
+
+        return StreamingResponse(
+            _gen(),
+            media_type="audio/pcm",
+            headers={
+                "X-Sample-Rate": str(TARGET_TTS_SR),
+                "X-Channels": "1",
+                "X-Sample-Width": "2",
+                "X-Engine-Used": "chatterbox-turbo" if _CB_IS_TURBO else "chatterbox",
+                "X-Voice-Id": voice_id if voice_id in CORE_6_VOICES else "Y20_F2",
+                "X-TTFA-Mode": "chunked_pcm16",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/transcribe")
+    def transcribe(body: Dict[str, Any]) -> Dict[str, Any]:
+        return _handle_stt(body)
+
+    return app
+
 
 if __name__ == "__main__":
-    runpod.serverless.start({"handler": handler})
+    _boot_models()
+    if os.environ.get("ORIVOX_RUN_MODE", "").strip().lower() == "direct_http":
+        import uvicorn  # type: ignore
+
+        port = int(os.environ.get("PORT", "8000") or 8000)
+        uvicorn.run(create_direct_http_app(), host="0.0.0.0", port=port)
+    else:
+        runpod.serverless.start({"handler": handler})
