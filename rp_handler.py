@@ -378,12 +378,17 @@ def _boot_models() -> None:
         print(f"[BOOT][ERROR] faster-whisper load failed: {exc}", flush=True)
 
     # 4. Optional torch.compile on T3 transformer for faster AR decoding (opt-in via ORIVOX_TORCH_COMPILE=1)
+    _orig_t3_tfmr = None
     if ENABLE_TORCH_COMPILE and _CB_ENGINE is not None and _CB_IS_TURBO and dev == "cuda":
         try:
             t_comp = time.time()
+            _orig_t3_tfmr = _CB_ENGINE.t3.tfmr
             _CB_ENGINE.t3.tfmr = torch.compile(_CB_ENGINE.t3.tfmr, mode="reduce-overhead")
             print(f"[BOOT] torch.compile(t3.tfmr, reduce-overhead) enabled in {time.time() - t_comp:.2f}s", flush=True)
         except Exception as exc:
+            if _orig_t3_tfmr is not None:
+                _CB_ENGINE.t3.tfmr = _orig_t3_tfmr
+                _orig_t3_tfmr = None
             print(f"[BOOT][WARN] torch.compile skipped ({exc}); using eager T3.", flush=True)
 
     # 5. Warmup 1 short ChatterboxTurboTTS inference to compile CUDA kernels
@@ -394,6 +399,15 @@ def _boot_models() -> None:
             print(f"[BOOT] ChatterboxTurboTTS warmup done in {(time.perf_counter() - tw) * 1000.0:.1f}ms", flush=True)
         except Exception as exc:
             print(f"[BOOT][WARN] Chatterbox warmup warning: {exc}", flush=True)
+            if _orig_t3_tfmr is not None:
+                print("[BOOT][WARN] Reverting torch.compile(t3.tfmr) to eager mode after warmup failure.", flush=True)
+                _CB_ENGINE.t3.tfmr = _orig_t3_tfmr
+                try:
+                    tw2 = time.perf_counter()
+                    _synthesize_tts_locked("Hi there!", voice_id="Y20_F2")
+                    print(f"[BOOT] Eager ChatterboxTurboTTS warmup done in {(time.perf_counter() - tw2) * 1000.0:.1f}ms", flush=True)
+                except Exception as exc2:
+                    print(f"[BOOT][WARN] Eager warmup warning: {exc2}", flush=True)
 
     _BOOT_SEC = round(time.time() - t_boot, 2)
     print(f"[BOOT] Worker READY in {_BOOT_SEC}s (gpu={_GPU_NAME}, voices={sorted(_COND_CACHE.keys())})", flush=True)
@@ -673,19 +687,27 @@ def _synthesize_tts_stream_locked(
             if toks.numel() == 0:
                 continue
 
+            # Use finalize=True to avoid chatterbox-tts 0.1.7 S3Gen meanflow noise shape mismatch
+            # (`noised_mels` has length T*2 while `finalize=False` trims h to (T-3)*2).
+            # We preserve the exact 3-token lookahead right-context by slicing off the last 6 mel frames on non-final chunks.
             mels = _CB_ENGINE.s3gen.flow_inference(
                 toks,
                 ref_dict=_CB_ENGINE.conds.gen,
                 n_cfm_timesteps=2,
-                finalize=is_final,
+                finalize=True,
             )
             mels = mels.to(dtype=_CB_ENGINE.s3gen.dtype)
             total_mel_frames = int(mels.size(-1))
-            if total_mel_frames <= prev_mel_frames:
+            usable_mel_frames = (
+                total_mel_frames
+                if is_final
+                else max(0, total_mel_frames - STREAM_LOOKAHEAD_TOKENS * 2)
+            )
+            if usable_mel_frames <= prev_mel_frames:
                 continue
 
-            new_mels = mels[:, :, prev_mel_frames:]
-            prev_mel_frames = total_mel_frames
+            new_mels = mels[:, :, prev_mel_frames:usable_mel_frames]
+            prev_mel_frames = usable_mel_frames
 
             wav_t, hift_cache_source = _CB_ENGINE.s3gen.hift_inference(new_mels, hift_cache_source)
             if chunk_idx == 0 and hasattr(_CB_ENGINE.s3gen, "trim_fade"):
@@ -899,15 +921,29 @@ def create_direct_http_app():
         next_tokens = int(body.get("next_chunk_tokens") or STREAM_NEXT_CHUNK_TOKENS)
 
         def _gen() -> Iterator[bytes]:
+            emitted_any = False
             with _GPU_LOCK:
-                for chunk in _synthesize_tts_stream_locked(
-                    text,
-                    voice_id=voice_id,
-                    first_chunk_tokens=first_tokens,
-                    next_chunk_tokens=next_tokens,
-                ):
-                    if chunk:
-                        yield chunk
+                try:
+                    for chunk in _synthesize_tts_stream_locked(
+                        text,
+                        voice_id=voice_id,
+                        first_chunk_tokens=first_tokens,
+                        next_chunk_tokens=next_tokens,
+                    ):
+                        if chunk:
+                            emitted_any = True
+                            yield chunk
+                except Exception as exc:
+                    import traceback
+                    print(f"[STREAM][ERROR] _synthesize_tts_stream_locked failed: {exc}", flush=True)
+                    traceback.print_exc()
+                    if not emitted_any:
+                        try:
+                            wav = _synthesize_tts_locked(text, voice_id=voice_id)
+                            yield _float32_to_pcm16_bytes(wav)
+                        except Exception as fb_exc:
+                            print(f"[STREAM][ERROR] fallback failed: {fb_exc}", flush=True)
+                            raise
 
         return StreamingResponse(
             _gen(),
